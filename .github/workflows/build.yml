@@ -1,0 +1,130 @@
+# Builds ghcr.io/ncbudd/wizarr:<upstream tag> = an upstream Wizarr release + the commits on branch `stack`.
+#
+# `stack` holds only our commits on top of an upstream release (each one is also an open upstream PR).
+# When upstream publishes a new release, this job replays those commits onto it, runs the unit tests,
+# builds the image and moves `stack` onto the new release. If a commit no longer applies, or the tests
+# fail, the run fails and nothing is published, so the running image stays as it is.
+# A commit that upstream merged as-is drops out by itself (it becomes empty); one merged with changes
+# shows up as a conflict, and is then removed from `stack` by hand.
+name: Build fork image
+
+on:
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream tag to build (default: latest release)"
+        required: false
+      force:
+        description: "Rebuild even if the image already exists"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: build-fork-image
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      IMAGE: ghcr.io/ncbudd/wizarr
+    steps:
+      - name: Check out the fork
+        uses: actions/checkout@v4
+        with:
+          ref: stack
+          fetch-depth: 0
+
+      - name: Pick the upstream release
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-}"
+          if [ -z "$tag" ]; then
+            tag=$(gh api repos/wizarrrr/wizarr/releases/latest --jq .tag_name)
+          fi
+          if ! [[ "$tag" =~ ^v[0-9]{4}\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::unexpected upstream tag '$tag'"; exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Skip if this release is already built
+        id: exists
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          if [ "$FORCE" != "true" ] && docker manifest inspect "$IMAGE:$TAG" >/dev/null 2>&1; then
+            echo "$IMAGE:$TAG already exists"; echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Replay our commits onto the release
+        if: steps.exists.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "Ncbudd"
+          git config user.email "Ncbudd@users.noreply.github.com"
+          git remote add upstream https://github.com/wizarrrr/wizarr.git
+          git fetch --quiet --no-tags upstream main "refs/tags/$TAG:refs/tags/$TAG"
+          ours=$(git rev-list --reverse --no-merges HEAD ^upstream/main)
+          echo "Our commits:"; for c in $ours; do git log -1 --format='  %h %s' "$c"; done
+          [ -n "$ours" ] || { echo "::warning::no fork commits left; use the official image"; }
+          git checkout --quiet -B build "refs/tags/$TAG"
+          for c in $ours; do
+            if ! git cherry-pick --empty=drop "$c" >/dev/null 2>&1; then
+              echo "::error::$(git log -1 --format='%h %s' "$c") does not apply on $TAG. Fix or drop it on branch stack."
+              git status --short; git cherry-pick --abort || true
+              exit 1
+            fi
+          done
+          git log --oneline "refs/tags/$TAG..HEAD"
+
+      - name: Set up uv
+        if: steps.exists.outputs.skip != 'true'
+        uses: astral-sh/setup-uv@v6
+
+      - name: Unit tests
+        if: steps.exists.outputs.skip != 'true'
+        run: |
+          uv sync --dev --frozen
+          uv run pytest -q -p no:cacheprovider --ignore=tests/e2e -m "not e2e" -W ignore
+
+      - name: Build and push the image
+        if: steps.exists.outputs.skip != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.tag.outputs.tag }}
+            ${{ env.IMAGE }}:stack
+          labels: |
+            org.opencontainers.image.source=https://github.com/ncbudd/wizarr
+            org.opencontainers.image.version=${{ steps.tag.outputs.tag }}
+            org.opencontainers.image.description=Wizarr ${{ steps.tag.outputs.tag }} plus the open PRs on branch stack
+
+      - name: Move stack onto the release
+        if: steps.exists.outputs.skip != 'true'
+        run: git push --force-with-lease=stack origin build:stack
